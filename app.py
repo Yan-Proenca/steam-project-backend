@@ -2579,6 +2579,128 @@ def _normalizar_perguntas_quiz(perguntas):
 
     return normalizadas, None
 
+# =============================================================================
+# PROFESSOR — LISTAR QUIZZES DE UMA TURMA
+# GET /api/professor/salas/<sala_id>/quizzes
+# =============================================================================
+
+@app.route(
+    "/api/professor/salas/<sala_id>/quizzes",
+    methods=["GET"]
+)
+@token_required
+@professor_required
+def listar_quizzes_sala(current_user, sala_id):
+
+    db = get_user_supabase()
+    professor_id = current_user["id"]
+
+    # Validar identificador da sala
+    if not _uuid_valido(sala_id):
+        return _error("ID da sala inválido.", 400)
+
+    # Verificar se a sala pertence ao professor
+    sala = _sala_do_professor(
+        db,
+        sala_id,
+        professor_id
+    )
+
+    if not sala:
+        return _error(
+            "Sala não encontrada ou sem permissão.",
+            404
+        )
+
+    try:
+        # Consultar quizzes da sala
+        query = (
+            db.table("quiz")
+            .select("*")
+            .eq("sala_id", sala_id)
+        )
+
+        # Filtro por período/semestre
+        periodo_id = request.args.get("periodo_id")
+
+        if periodo_id:
+            if not _uuid_valido(periodo_id):
+                return _error("ID do período inválido.", 400)
+
+            query = query.eq("periodo_id", periodo_id)
+
+        # Pesquisa pelo título
+        busca = (
+            request.args.get("busca")
+            or request.args.get("search")
+            or request.args.get("q")
+            or ""
+        ).strip()
+
+        if busca:
+            query = query.ilike(
+                "titulo",
+                f"%{busca}%"
+            )
+
+        # Ordenar pelos mais recentes
+        quizzes = (
+            query
+            .order("criado_em", desc=True)
+            .execute()
+            .data or []
+        )
+
+        # Contabilizar perguntas de cada quiz
+        quiz_ids = [
+            quiz["id"]
+            for quiz in quizzes
+        ]
+
+        contagem_perguntas = {}
+
+        if quiz_ids:
+
+            perguntas = (
+                db.table("question")
+                .select("quiz_id")
+                .in_("quiz_id", quiz_ids)
+                .execute()
+                .data or []
+            )
+
+            for pergunta in perguntas:
+
+                quiz_id = pergunta["quiz_id"]
+
+                contagem_perguntas[quiz_id] = (
+                    contagem_perguntas.get(quiz_id, 0) + 1
+                )
+
+        # Adicionar quantidade de perguntas à resposta
+        for quiz in quizzes:
+
+            quiz["total_perguntas"] = contagem_perguntas.get(
+                quiz["id"],
+                0
+            )
+
+        return _success({
+            "quizzes": quizzes,
+            "total": len(quizzes)
+        })
+
+    except Exception:
+
+        app.logger.exception(
+            "Erro ao consultar quizzes da turma."
+        )
+
+        return _error(
+            "Não foi possível consultar os quizzes.",
+            500
+        )
+
 
 @app.route("/api/professor/salas/<sala_id>/quizzes", methods=["POST"])
 @token_required
