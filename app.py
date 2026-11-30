@@ -10,8 +10,9 @@ from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 from supabase import create_client, Client
 from dotenv import load_dotenv
+import time
 from google import genai
-from google.genai import types
+from google.genai import types, errors as genai_errors
 
 
 load_dotenv()
@@ -2955,6 +2956,84 @@ def criar_quiz(current_user, sala_id):
             500
         )
 
+# -----------------------------------------------------------------------------
+# PROFESSOR — ABRIR UM QUIZ PARA EDIÇÃO
+# GET /api/professor/salas/<sala_id>/quizzes/<quiz_id>
+# Devolve o quiz com todas as perguntas (COM gabarito/resposta_correta,
+# diferente da rota do aluno) para preencher o formulário de edição.
+# -----------------------------------------------------------------------------
+@app.route("/api/professor/salas/<sala_id>/quizzes/<quiz_id>", methods=["GET"])
+@token_required
+@professor_required
+def ver_quiz_professor(current_user, sala_id, quiz_id):
+
+    db = get_user_supabase()
+    professor_id = current_user["id"]
+
+    if not _uuid_valido(sala_id) or not _uuid_valido(quiz_id):
+        return _error("ID da sala ou do questionário inválido.", 400)
+
+    if not _sala_do_professor(db, sala_id, professor_id):
+        return _error("Sala não encontrada ou sem permissão.", 404)
+
+    quiz_r = (
+        db.table("quiz")
+        .select("*")
+        .eq("id", quiz_id)
+        .eq("sala_id", sala_id)
+        .execute()
+    )
+
+    if not quiz_r.data:
+        return _error("Questionário não encontrado nesta sala.", 404)
+
+    quiz = quiz_r.data[0]
+
+    try:
+        perguntas = (
+            db.table("question")
+            .select("*")
+            .eq("quiz_id", quiz_id)
+            .order("ordem")
+            .execute()
+            .data or []
+        )
+
+        # Mesma checagem usada em editar_quiz: o front usa isso para decidir
+        # se mostra o formulário travado (somente leitura) ou editável, sem
+        # precisar de uma segunda chamada separada.
+        tentativas_estruturadas = (
+            db.table("quiz_tentativa")
+            .select("id")
+            .eq("quiz_id", quiz_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+        tentativas_legado = (
+            db.table("quiz_progress")
+            .select("id")
+            .eq("quiz_id", quiz_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+
+        return _success({
+            "quiz": quiz,
+            "perguntas": perguntas,
+            "total_perguntas": len(perguntas),
+            "possui_tentativas": bool(tentativas_estruturadas or tentativas_legado),
+        })
+
+    except Exception:
+        app.logger.exception("Erro ao consultar questionário para edição.")
+        return _error(
+            "Não foi possível consultar o questionário.",
+            500
+        )
+
+
 @app.route("/api/professor/salas/<sala_id>/quizzes/<quiz_id>", methods=["PATCH"])
 @token_required
 @professor_required
@@ -3018,7 +3097,21 @@ def editar_quiz(current_user, sala_id, quiz_id):
 
     quiz_atual = quiz_r.data[0]
 
-    tentativas = (
+    # Bloqueia a edição se já existir QUALQUER tentativa estruturada
+    # (quiz_tentativa — fluxo atual de prova/treino com cronômetro, gabarito
+    # etc.) OU qualquer registro legado em quiz_progress. Checar só uma das
+    # duas tabelas permitia editar perguntas por baixo de alunos que já
+    # tinham tentativa em quiz_tentativa mas nenhum registro em quiz_progress.
+    tentativas_estruturadas = (
+        db.table("quiz_tentativa")
+        .select("id")
+        .eq("quiz_id", quiz_id)
+        .limit(1)
+        .execute()
+        .data
+    )
+
+    tentativas_legado = (
         db.table("quiz_progress")
         .select("id")
         .eq("quiz_id", quiz_id)
@@ -3027,7 +3120,7 @@ def editar_quiz(current_user, sala_id, quiz_id):
         .data
     )
 
-    if tentativas:
+    if tentativas_estruturadas or tentativas_legado:
         return _error(
             "Este questionário já possui respostas registradas e não pode ser editado.",
             409
@@ -3723,6 +3816,28 @@ def excluir_material(current_user, sala_id, material_id):
 # =============================================================================
 # PROFESSOR — GERAÇÃO DE QUIZ COM GEMINI (não acessa dados de sala/aluno)
 # =============================================================================
+_GEMINI_MAX_TENTATIVAS = 3          # nº de tentativas antes de desistir
+_GEMINI_TIMEOUT_SEGUNDOS = 20        # timeout por chamada (cobre "demora")
+_GEMINI_BACKOFF_BASE_SEGUNDOS = 1.5  # espera entre tentativas (1.5s, 3s, ...)
+
+
+def _gemini_erro_e_transitorio(exc: Exception) -> bool:
+    """
+    True se o erro for transitório (vale a pena tentar de novo): 503
+    (serviço sobrecarregado/indisponível), outros 5xx, ou timeout de rede.
+    False para erros que não vão se resolver tentando de novo (ex: 400 de
+    prompt inválido, 401/403 de API key errada) — nesses, falha na hora.
+    """
+    if isinstance(exc, genai_errors.ServerError):
+        return True
+    if isinstance(exc, genai_errors.APIError):
+        codigo = getattr(exc, "code", None)
+        return bool(codigo) and 500 <= int(codigo) < 600
+    # Timeouts de rede (httpx/requests) não chegam como APIError
+    texto = str(exc).lower()
+    return "timeout" in texto or "timed out" in texto
+
+
 @app.route("/api/professor/gemini/gerar-quiz", methods=["POST"])
 @token_required
 @professor_required
@@ -3730,13 +3845,24 @@ def gerar_quiz_gemini(current_user):
     if genai_client is None:
         return _error("Serviço de geração de quiz indisponível (GEMINI_API_KEY não configurada).", 500)
 
-    body = request.get_json() or {}
-    tema = body.get("tema", "").strip()
-    quantidade = int(body.get("quantidade", 5) or 5)
+    body = request.get_json(silent=True) or {}
+    tema = (body.get("tema") or "").strip()
+
+    quantidade_raw = body.get("quantidade", 5)
+    try:
+        quantidade = int(quantidade_raw)
+    except (ValueError, TypeError):
+        return _error("A quantidade de perguntas precisa ser um número inteiro.", 400)
+    if quantidade < 1 or quantidade > 20:
+        return _error("A quantidade de perguntas deve estar entre 1 e 20.", 400)
+
     dificuldade = body.get("dificuldade", "medio")
+    if not isinstance(dificuldade, str) or dificuldade.strip().lower() not in ("facil", "medio", "dificil"):
+        return _error("Dificuldade inválida. Utilize facil, medio ou dificil.", 400)
+    dificuldade = dificuldade.strip().lower()
 
     if not tema:
-        return _error("Informe o tema do quiz.")
+        return _error("Informe o tema do quiz.", 400)
 
     prompt = (
         f"Gere {quantidade} perguntas de múltipla escolha sobre '{tema}', "
@@ -3745,16 +3871,61 @@ def gerar_quiz_gemini(current_user):
         '{"perguntas": [{"pergunta": "...", "opcoes": ["A", "B", "C", "D"], "resposta_correta": "A"}]}'
     )
 
-    try:
-        response = genai_client.models.generate_content(
-            model="gemini-3.7-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        dados = json.loads(response.text)
-        return _success(dados)
-    except Exception as e:
-        return _error(f"Erro ao gerar quiz: {str(e)}", 500)
+    ultimo_erro = None
+
+    for tentativa in range(1, _GEMINI_MAX_TENTATIVAS + 1):
+        try:
+            response = genai_client.models.generate_content(
+                model="gemini-3.7-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    http_options=types.HttpOptions(
+                        timeout=_GEMINI_TIMEOUT_SEGUNDOS * 1000  # em ms
+                    ),
+                ),
+            )
+
+            try:
+                dados = json.loads(response.text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                app.logger.exception(
+                    "IA respondeu em formato inesperado ao gerar quiz (tentativa %s).",
+                    tentativa,
+                )
+                return _error(
+                    "A IA retornou uma resposta em formato inesperado. Tente novamente.",
+                    502,
+                )
+
+            return _success(dados)
+
+        except Exception as e:
+            ultimo_erro = e
+
+            if not _gemini_erro_e_transitorio(e):
+                app.logger.exception("Erro não recuperável ao gerar quiz com a IA.")
+                return _error(
+                    "Não foi possível gerar o quiz com a IA. Verifique o tema informado "
+                    "e tente novamente.",
+                    502,
+                )
+
+            app.logger.warning(
+                "Falha transitória da IA ao gerar quiz (tentativa %s/%s): %s",
+                tentativa, _GEMINI_MAX_TENTATIVAS, e,
+            )
+
+            if tentativa < _GEMINI_MAX_TENTATIVAS:
+                time.sleep(_GEMINI_BACKOFF_BASE_SEGUNDOS * tentativa)
+
+    # Esgotou as tentativas — erro transitório persistente (ex: 503 contínuo)
+    app.logger.error("IA indisponível após %s tentativas: %s", _GEMINI_MAX_TENTATIVAS, ultimo_erro)
+    return _error(
+        "O serviço de geração por IA está indisponível no momento. "
+        "Tente novamente em alguns minutos ou monte o quiz manualmente.",
+        503,
+    )
 
 
 # =============================================================================
@@ -5112,7 +5283,14 @@ def ver_estado_tentativa_quiz(current_user, quiz_id):
         tentativa_ativa = _expirar_se_vencida(db, tentativa_ativa)
 
     finalizadas = [t for t in tentativas if t["status"] == "finalizada"]
-    pode_iniciar_nova = len(tentativas) < quiz.get("tentativas_permitidas", 1)
+
+    # Mesma regra de limite usada em iniciar_tentativa_quiz: NULL/None em
+    # tentativas_permitidas significa ilimitado (treino), nunca "0 permitidas".
+    # Comparar len(...) diretamente com None levantaria TypeError em Python 3.
+    limite_tentativas = quiz.get("tentativas_permitidas", 1)
+    pode_iniciar_nova = (
+        limite_tentativas is None or len(tentativas) < limite_tentativas
+    )
 
     return _success({
         "quiz": {
