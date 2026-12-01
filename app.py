@@ -4348,22 +4348,37 @@ def enviar_missao(current_user):
 
         progresso_ids_por_aluno = {}
         for destino_id in alunos_destino:
+            # Para o próprio aluno que está enviando, o client RLS normal
+            # (db) já autoriza a operação. Para os colegas de equipe, o
+            # RLS de progresso_missoes exige aluno_id = auth.uid(), então
+            # usamos o client admin (service role) para propagar a entrega
+            # — é uma decisão do backend, não algo que o RLS do aluno
+            # deveria precisar permitir.
+            cliente_insercao = db if destino_id == aluno_id else supabase_admin
+            if cliente_insercao is None:
+                return _error(
+                    "Configuração do servidor incompleta (SUPABASE_SERVICE_KEY "
+                    "ausente) — não é possível registrar a entrega para toda a equipe.",
+                    500,
+                )
+
             existente = existentes_por_aluno.get(destino_id)
             if existente:
-                db.table("progresso_missoes").update(dados_entrega).eq("id", existente["id"]).execute()
+                cliente_insercao.table("progresso_missoes").update(dados_entrega).eq("id", existente["id"]).execute()
                 progresso_ids_por_aluno[destino_id] = existente["id"]
             else:
-                r = db.table("progresso_missoes").insert({
+                r = cliente_insercao.table("progresso_missoes").insert({
                     "aluno_id": destino_id,
                     "missao_id": missao_id,
                     **dados_entrega,
                 }).execute()
                 progresso_ids_por_aluno[destino_id] = r.data[0]["id"]
-
+  
         if anexos_enviados:
-            for progresso_id in progresso_ids_por_aluno.values():
-                db.table("progresso_missoes_anexos").delete().eq("progresso_id", progresso_id).execute()
-                db.table("progresso_missoes_anexos").insert([
+            for destino_id, progresso_id in progresso_ids_por_aluno.items():
+                cliente_insercao = db if destino_id == aluno_id else supabase_admin
+                cliente_insercao.table("progresso_missoes_anexos").delete().eq("progresso_id", progresso_id).execute()
+                cliente_insercao.table("progresso_missoes_anexos").insert([
                     {"progresso_id": progresso_id, "url": a["url"], "nome_arquivo": a["nome_arquivo"]}
                     for a in anexos_enviados
                 ]).execute()
