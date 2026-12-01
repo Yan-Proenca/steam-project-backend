@@ -1967,13 +1967,30 @@ def ver_entrega(current_user, progresso_id):
                 membros_r = db.table("equipe_membros").select("perfis(nome)").eq("equipe_id", equipe_id).execute().data
                 membros_equipe = [m["perfis"]["nome"] for m in membros_r if m.get("perfis")]
 
+    # A autorização já foi validada acima (_progresso_da_sala_professor: a
+    # missão pertence a uma sala deste professor). Por isso os anexos são lidos
+    # com o client admin: se a policy de RLS de `progresso_missoes_anexos` não
+    # liberar SELECT para o professor, o PostgREST NÃO dá erro — devolve lista
+    # vazia, e a tela do professor fica sem nenhum anexo.
+    cliente_anexos = supabase_admin or db
     anexos = (
-        db.table("progresso_missoes_anexos")
+        cliente_anexos.table("progresso_missoes_anexos")
         .select("id, url, nome_arquivo, criado_em")
         .eq("progresso_id", progresso_id)
         .order("criado_em")
         .execute().data
-    )
+    ) or []
+
+    # Compatibilidade: entregas antigas (ou em que só `url_entrega` foi
+    # gravada) não têm linhas em progresso_missoes_anexos.
+    if not anexos and progresso.get("url_entrega"):
+        url_legado = progresso["url_entrega"]
+        anexos = [{
+            "id": None,
+            "url": url_legado,
+            "nome_arquivo": url_legado.rsplit("/", 1)[-1],
+            "criado_em": progresso.get("entregue_em"),
+        }]
 
     return _success({
         "progresso": progresso,
